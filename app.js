@@ -1,6 +1,7 @@
-/* 国有林 現場写真送信（試作）
- * 流れ：写真を選ぶ → まず端末内(IndexedDB)に保存 → 1枚ずつ送信 → 成功したら端末から消す
+/* 国有林 現場写真送信（試作 v4）
+ * 流れ：写真を選ぶ →（任意で作業を付ける）→ まず端末内(IndexedDB)に保存 → 1枚ずつ送信 → 成功したら端末から消す
  * 電波がない・送信失敗のときは端末に残り、通信復帰・画面表示・定期タイマーで自動再送する。
+ * v4：送信ボタンを押した時点で、端末の中だけで「撮れている／足りない」を計算して表示する（電波なしでも動く）。
  */
 (function () {
   "use strict";
@@ -9,6 +10,11 @@
   const LS_USER = "kokuyurin.user";
   const LS_SITES = "kokuyurin.sites";
   const LS_SITE = "kokuyurin.lastSite";
+  const LS_RESULT = "kokuyurin.result.";   // 事務所が共有した結果
+  const LS_REQ = "kokuyurin.req.";         // 現場ごとの必要写真
+  const LS_PROG = "kokuyurin.prog.";       // サーバーから最後に受け取った集計
+  const LS_DECL = "kokuyurin.decl.";       // まだサーバーの集計に入っていない、自分の申告
+  const OTHER = "その他（必要写真にない作業）";
 
   const $ = (id) => document.getElementById(id);
   const ls = {
@@ -16,6 +22,8 @@
     set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
     del(k) { try { localStorage.removeItem(k); } catch (e) {} },
   };
+  const jget = (k, d) => { try { const v = JSON.parse(ls.get(k)); return v == null ? d : v; } catch (e) { return d; } };
+  const jset = (k, v) => ls.set(k, JSON.stringify(v));
 
   // ---------- IndexedDB ----------
   let dbp = null;
@@ -82,6 +90,87 @@
   }
   function mb(n) { return (n / 1024 / 1024).toFixed(1) + "MB"; }
   function show(el, cls, text) { el.innerHTML = text ? '<div class="msg ' + cls + '">' + text + "</div>" : ""; }
+  function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+  const hhmm = (ms) => { const d = new Date(ms), p = (n) => String(n).padStart(2, "0"); return (d.getMonth() + 1) + "/" + d.getDate() + " " + p(d.getHours()) + ":" + p(d.getMinutes()); };
+
+  // ---------- 撮影日時（EXIF）を端末で読む ----------
+  // JPEG の中の記録から DateTimeOriginal を優先して読む。無ければ DateTime。
+  // どちらも読めないとき（HEICなど）は、ファイルの最終更新日時を使う。
+  function exifText(dv, p, n) { let s = ""; for (let i = 0; i < n; i++) s += String.fromCharCode(dv.getUint8(p + i)); return s; }
+  function exifTime(s) {
+    const m = /^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(s || ""));
+    if (!m || m[1] === "0000") return 0;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime(); // 現地（日本）時刻として読む
+  }
+  function readTiff(dv, base, end) {
+    if (base + 8 > end) return 0;
+    const bo = exifText(dv, base, 2);
+    if (bo !== "II" && bo !== "MM") return 0;
+    const le = bo === "II";
+    const u16 = (p) => dv.getUint16(p, le), u32 = (p) => dv.getUint32(p, le);
+    if (u16(base + 2) !== 42) return 0;
+    const scan = (ifd, want) => {
+      const out = {};
+      if (ifd + 2 > end) return out;
+      const n = u16(ifd);
+      for (let i = 0; i < n; i++) {
+        const e = ifd + 2 + i * 12;
+        if (e + 12 > end) break;
+        const tag = u16(e), type = u16(e + 2), cnt = u32(e + 4);
+        if (want.indexOf(tag) < 0) continue;
+        if (tag === 0x8769) { out[tag] = base + u32(e + 8); continue; } // Exif情報の位置
+        if (type !== 2 || cnt < 1 || cnt > 64) continue;               // 文字（ASCII）だけ読む
+        const vp = cnt > 4 ? base + u32(e + 8) : e + 8;
+        if (vp + cnt > end) continue;
+        out[tag] = exifText(dv, vp, cnt).replace(/\0[\s\S]*$/, "");
+      }
+      return out;
+    };
+    const a = scan(base + u32(base + 4), [0x8769, 0x0132]);
+    if (a[0x8769]) {
+      const t = exifTime(scan(a[0x8769], [0x9003])[0x9003]);
+      if (t) return t;
+    }
+    return exifTime(a[0x0132]);
+  }
+  function parseExifDate(buf) {
+    const dv = new DataView(buf);
+    if (dv.byteLength < 4 || dv.getUint16(0) !== 0xffd8) return 0; // JPEGではない
+    let off = 2;
+    while (off + 4 <= dv.byteLength) {
+      if (dv.getUint8(off) !== 0xff) break;
+      const marker = dv.getUint8(off + 1);
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) { off += 2; continue; }
+      if (marker === 0xda) break; // ここから画像データ
+      const len = dv.getUint16(off + 2);
+      if (len < 2) break;
+      if (marker === 0xe1 && off + 10 <= dv.byteLength && exifText(dv, off + 4, 4) === "Exif") {
+        return readTiff(dv, off + 10, Math.min(dv.byteLength, off + 2 + len));
+      }
+      off += 2 + len;
+    }
+    return 0;
+  }
+  async function shotAtOf(file) {
+    try {
+      const head = await file.slice(0, 256 * 1024).arrayBuffer();
+      const t = parseExifDate(head);
+      if (t) return { at: t, from: "exif" };
+    } catch (e) {}
+    return { at: file.lastModified || Date.now(), from: "file" };
+  }
+
+  // 一覧用の小さい画像を作る。作れない形式（HEICなど）は空にしてファイル名を出す
+  async function makeThumb(file) {
+    try {
+      const bmp = await createImageBitmap(file);
+      const w = 240, h = Math.max(1, Math.round(bmp.height * w / bmp.width));
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      if (bmp.close) bmp.close();
+      return c.toDataURL("image/jpeg", 0.7);
+    } catch (e) { return ""; }
+  }
 
   // ---------- 通信 ----------
   // Apps Script はプリフライト不要な text/plain で送る（CORSで弾かれないため）
@@ -105,7 +194,7 @@
     }
   }
 
-  // ---------- 送信キー・現場一覧 ----------
+  // ---------- 送信キー・現場一覧・必要写真 ----------
   async function loadSites() {
     const key = ls.get(LS_KEY);
     if (!key) return;
@@ -113,8 +202,14 @@
       const r = await api({ action: "sites", key });
       if (r.ok) {
         ls.set(LS_USER, r.user || "");
-        ls.set(LS_SITES, JSON.stringify(r.sites || []));
+        const sites = (r.sites || []).map((s) => {
+          if (s.required) jset(LS_REQ + s.id, s.required); // 必要写真を端末内に保存（電波がなくても使う）
+          return { id: s.id, name: s.name, detail: s.detail };
+        });
+        jset(LS_SITES, sites);
         renderSites();
+        renderWorkOptions();
+        renderProgress();
       } else if (r.error === "unauthorized") {
         needKey("送信キーが無効になっています。事務所に確認してください。");
       }
@@ -124,8 +219,7 @@
     }
   }
   function renderSites() {
-    let sites = [];
-    try { sites = JSON.parse(ls.get(LS_SITES) || "[]"); } catch (e) {}
+    const sites = jget(LS_SITES, []);
     const sel = $("site-select");
     const last = ls.get(LS_SITE);
     sel.innerHTML = '<option value="">現場を選んでください</option>' +
@@ -135,26 +229,34 @@
     $("user-pill").textContent = ls.get(LS_USER) ? ls.get(LS_USER) + " さん" : "未設定";
     updateSendBtn();
   }
-  function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
   function needKey(msg) {
     $("key-card").classList.remove("hidden");
     $("send-card").classList.add("hidden");
     show($("key-msg"), "err", msg || "");
   }
-
-  // ---------- 事務所からの過不足結果 ----------
-  const LS_RESULT = "kokuyurin.result.";
   function currentSite() { return $("site-select").value || ls.get(LS_SITE) || ""; }
+  function requiredOf(site) { return jget(LS_REQ + site, []); }
+  // その作業の区分の並び（必要写真に書かれている順）
+  function kubunList(site, work) {
+    const out = [];
+    requiredOf(site).forEach((r) => { if (r.work === work && out.indexOf(r.kubun) < 0) out.push(r.kubun); });
+    return out;
+  }
+  function workList(site) {
+    const out = [];
+    requiredOf(site).forEach((r) => { if (out.indexOf(r.work) < 0) out.push(r.work); });
+    return out;
+  }
+
+  // ---------- 事務所からの過不足結果（共有されたもの） ----------
   async function loadResult() {
     const key = ls.get(LS_KEY), site = currentSite();
     if (!key || !site) { renderResult(null); return; }
     try {
       const r = await api({ action: "status", key, siteId: site });
-      if (r.ok) ls.set(LS_RESULT + site, JSON.stringify(r.shared || null));
+      if (r.ok) jset(LS_RESULT + site, r.shared || null);
     } catch (e) { /* 電波なし：前回受け取った結果を表示 */ }
-    let shared = null;
-    try { shared = JSON.parse(ls.get(LS_RESULT + site) || "null"); } catch (e) {}
-    renderResult(shared);
+    renderResult(jget(LS_RESULT + site, null));
   }
   function renderResult(shared) {
     const card = $("result-card");
@@ -175,12 +277,96 @@
       : '<div class="msg ok">必要な写真はすべてそろっています。</div>';
   }
 
-  // ---------- 写真選択・保存 ----------
-  let picked = [];
-  function updateSendBtn() {
-    $("send-btn").disabled = !($("site-select").value && picked.length);
+  // ---------- 自分の申告（まだサーバーの集計に入っていない分） ----------
+  function declGet(site) { return jget(LS_DECL + site, []); }
+  function declAdd(site, e) {
+    const l = declGet(site);
+    const i = l.findIndex((x) => x.sha === e.sha);
+    if (i >= 0) l[i] = e; else l.push(e);
+    jset(LS_DECL + site, l);
   }
-  function onPick(e) {
+  function declSent(site, sha) {
+    const l = declGet(site);
+    const i = l.findIndex((x) => x.sha === sha);
+    if (i >= 0) { l[i].sent = true; jset(LS_DECL + site, l); }
+  }
+  // サーバーの集計を受け取り直した時点で、送信済みの申告はサーバー側に入っているので消す
+  function declPrune(site) { jset(LS_DECL + site, declGet(site).filter((x) => !x.sent)); }
+
+  // ---------- その場の過不足 ----------
+  async function refreshProgress() {
+    const key = ls.get(LS_KEY), site = currentSite();
+    if (!key || !site) { renderProgress(); return; }
+    try {
+      const r = await api({ action: "progress", key, siteId: site });
+      if (r.ok) { jset(LS_PROG + site, { at: r.at, items: r.items || [] }); declPrune(site); }
+    } catch (e) { /* 電波なし：前回受け取った集計のまま */ }
+    renderProgress();
+  }
+  // 「サーバーから最後に受け取った集計」＋「まだ送っていない（または集計に入っていない）自分の申告」
+  function computeProgress(site) {
+    const req = requiredOf(site);
+    if (!req.length) return null;
+    const base = jget(LS_PROG + site, null);
+    const decl = declGet(site);
+    const items = req.map((it) => {
+      const b = (base && base.items || []).filter((i) => i.work === it.work && i.kubun === it.kubun)[0] || { confirmed: 0, pending: 0 };
+      const mine = decl.filter((d) => d.work === it.work && d.kubun === it.kubun).length;
+      const confirmed = b.confirmed || 0;
+      const waiting = (b.pending || 0) + mine;
+      const status = confirmed >= it.need ? "確認済み" : (confirmed + waiting >= it.need ? "撮影済み" : "不足");
+      return { work: it.work, kubun: it.kubun, need: it.need, confirmed: confirmed, waiting: waiting, status: status };
+    });
+    return { at: base ? base.at : null, items: items };
+  }
+  function renderProgress() {
+    const site = currentSite();
+    const p = site ? computeProgress(site) : null;
+    const card = $("progress-card");
+    if (!p) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    const n = (s) => p.items.filter((i) => i.status === s).length;
+    $("prog-pills").innerHTML = '<span class="pill ok">確認済み ' + n("確認済み") + '</span>' +
+      '<span class="pill off">撮影済み ' + n("撮影済み") + '</span>' +
+      '<span class="pill err">不足 ' + n("不足") + "</span>";
+    $("prog-note").textContent = "必要 " + p.items.length + "項目。" +
+      (p.at ? "事務所に届いている分（" + hhmm(new Date(p.at).getTime()) + " 時点）に、この端末からまだ送れていない分を足しています。"
+            : "事務所の集計をまだ受け取っていません。この端末で送った分だけ数えています。");
+
+    // 作業ごとにまとめて並べる。画面が長くなりすぎないよう、開くのは「この現場で撮った作業」だけ
+    //   ① 撮ったが足りない作業（開く）② 撮り終えて確認待ちの作業（開く）
+    //   ③ まだ1枚も撮っていない作業（すべて不足。1行にたたむ）④ そろった作業（たたむ）
+    const works = [];
+    p.items.forEach((i) => { let w = works.find((x) => x.work === i.work); if (!w) { w = { work: i.work, items: [] }; works.push(w); } w.items.push(i); });
+    works.forEach((w) => {
+      w.ng = w.items.filter((i) => i.status === "不足").length;
+      w.ck = w.items.filter((i) => i.status === "撮影済み").length;
+      w.started = w.items.some((i) => i.confirmed > 0 || i.waiting > 0);
+      w.rank = w.started ? (w.ng ? 0 : (w.ck ? 1 : 3)) : 2;
+    });
+    works.sort((a, b) => (a.rank - b.rank) || (b.ng - a.ng) || a.work.localeCompare(b.work));
+    const cls = { "確認済み": "k-ok", "撮影済み": "k-ck", "不足": "k-ng" };
+    const label = { "確認済み": "確認済み", "撮影済み": "撮影済み（確認待ち）", "不足": "不足" };
+    $("prog-list").innerHTML = works.map((w) => {
+      const head = w.ng ? '<span style="color:var(--err)">不足 ' + w.ng + "</span>"
+        : (w.ck ? '<span style="color:var(--warn)">確認待ち ' + w.ck + "</span>" : '<span style="color:var(--green)">そろいました</span>');
+      return '<details class="wg"' + (w.rank <= 1 ? " open" : "") + '><summary><span>' + escapeHtml(w.work) + "</span>" + head + "</summary><div>" +
+        w.items.map((i) => '<span class="kchip ' + cls[i.status] + '">' + escapeHtml(i.kubun) + "：" + label[i.status] + "</span>").join("") + "</div></details>";
+    }).join("");
+  }
+
+  // ---------- 写真選択 ----------
+  let picked = [];     // {file, name, size, shotAt, shotFrom, work, kubun, manual, sel, thumb}
+  let lastTapped = -1;
+  let pickSeq = 0;     // 選び直したときに、前回の読み取り結果で上書きしないための番号
+  function updateSendBtn() {
+    const ready = !!($("site-select").value && picked.length);
+    $("send-btn").disabled = !ready;
+    $("send-plain").classList.toggle("hidden", !picked.length);
+  }
+
+  async function onPick(e) {
+    const my = ++pickSeq;
     const files = Array.from(e.target.files || []);
     const msgs = [];
     let ok = files.filter(isImage);
@@ -188,40 +374,153 @@
     const big = ok.filter((f) => f.size > CFG.MAX_BYTES);
     if (big.length) { ok = ok.filter((f) => f.size <= CFG.MAX_BYTES); msgs.push(big.length + "枚は" + mb(CFG.MAX_BYTES) + "を超えるため除きました"); }
     if (ok.length > CFG.MAX_FILES) { msgs.push("最大" + CFG.MAX_FILES + "枚までです。先頭の" + CFG.MAX_FILES + "枚を使います"); ok = ok.slice(0, CFG.MAX_FILES); }
-    picked = ok;
+
     const total = ok.reduce((a, f) => a + f.size, 0);
-    $("pick-info").textContent = ok.length ? ok.length + "枚選択中（合計 " + mb(total) + "）" : "まだ選んでいません";
+    $("pick-info").textContent = ok.length ? ok.length + "枚選択中（合計 " + mb(total) + "）・撮影日時を読んでいます…" : "まだ選んでいません";
     show($("send-msg"), "warn", msgs.join("<br>"));
+
+    // 撮影日時を読んで、撮影順に並べる
+    const list = [];
+    for (const f of ok) {
+      const s = await shotAtOf(f);
+      if (my !== pickSeq) return; // 読んでいる間に選び直された
+      list.push({ file: f, name: f.name, size: f.size, shotAt: s.at, shotFrom: s.from, work: "", kubun: "", manual: false, sel: false, thumb: "" });
+    }
+    if (my !== pickSeq) return;
+    list.sort((a, b) => a.shotAt - b.shotAt || a.name.localeCompare(b.name));
+    picked = list;
+    lastTapped = -1;
+    const exifN = list.filter((p) => p.shotFrom === "exif").length;
+    $("pick-info").textContent = ok.length
+      ? ok.length + "枚選択中（合計 " + mb(total) + "）・撮影順に並べました" + (exifN < ok.length ? "（" + (ok.length - exifN) + "枚は撮影日時が無いため、端末の日時を使います）" : "")
+      : "まだ選んでいません";
+    renderWorkOptions();
+    renderWork();
     updateSendBtn();
   }
-  async function onSend() {
+
+  function renderWorkOptions() {
+    const site = currentSite();
+    const works = workList(site);
+    $("w-work").innerHTML = '<option value="">（作業を選ぶ）</option>' +
+      works.concat([OTHER]).map((w) => '<option value="' + escapeHtml(w) + '">' + escapeHtml(w) + "</option>").join("");
+  }
+
+  // 区分の自動付け（事務側と同じ決まり）：同じ作業の写真を撮影順に並べる
+  //   枚数と区分の数が同じ → 順番どおり ／ 区分が1つ → それ ／ 3区分で2枚以上 → 最初＝作業前・最後＝作業完了・間＝作業中
+  //   それ以外は空欄にして、事務側で決めてもらう
+  function autoKubun(work) {
+    if (!work || work === OTHER) return;
+    const list = kubunList(currentSite(), work);
+    const g = picked.filter((p) => p.work === work).sort((a, b) => a.shotAt - b.shotAt);
+    const n = g.length;
+    g.forEach((p, i) => {
+      if (p.manual) return; // 現場の人が自分で直した区分は書き換えない
+      let k = "";
+      if (n === list.length) k = list[i];
+      else if (list.length === 1) k = list[0];
+      else if (list.length === 3 && n >= 2) k = i === 0 ? list[0] : (i === n - 1 ? list[2] : list[1]);
+      p.kubun = k || "";
+    });
+  }
+
+  function renderWork() {
+    const block = $("work-block");
+    const site = currentSite();
+    if (!picked.length || !requiredOf(site).length) {
+      block.classList.add("hidden");
+      $("send-head").textContent = "3. 送る";
+      $("w-grid").innerHTML = "";
+      return;
+    }
+    block.classList.remove("hidden");
+    $("send-head").textContent = "4. 送る";
+    const selN = picked.filter((p) => p.sel).length;
+    $("w-count").textContent = selN + "枚選択中";
+    $("w-set").disabled = !selN;
+    $("w-grid").innerHTML = picked.map((p, i) => {
+      const ks = p.work && p.work !== OTHER ? kubunList(site, p.work) : [];
+      return '<div class="ti' + (p.sel ? " on" : "") + '" data-i="' + i + '" data-name="' + escapeHtml(p.name) + '" title="' + escapeHtml(p.name) + '">' +
+        '<div class="ph" data-i="' + i + '" style="' + (p.thumb ? "background-image:url('" + p.thumb + "')" : "") + '">' +
+        (p.thumb ? "" : '<span class="no">' + escapeHtml(p.name) + "</span>") +
+        '<span class="num">' + (i + 1) + "</span>" + (p.sel ? '<span class="tick">✓</span>' : "") + "</div>" +
+        '<div class="lb">' + (p.work ? '<div class="wk" title="' + escapeHtml(p.work) + '">' + escapeHtml(p.work) + "</div>" : '<div class="none">作業なし</div>') +
+        (ks.length ? '<select data-i="' + i + '">' + '<option value="">（区分なし）</option>' +
+          ks.map((k) => '<option value="' + escapeHtml(k) + '"' + (k === p.kubun ? " selected" : "") + ">" + escapeHtml(k) + "</option>").join("") + "</select>" : "") +
+        "</div></div>";
+    }).join("");
+    $("w-grid").querySelectorAll(".ph").forEach((el) => el.onclick = () => {
+      const i = Number(el.dataset.i);
+      picked[i].sel = !picked[i].sel;
+      lastTapped = i;
+      renderWork();
+    });
+    $("w-grid").querySelectorAll("select").forEach((el) => {
+      el.onclick = (ev) => ev.stopPropagation();
+      el.onchange = () => {
+        const i = Number(el.dataset.i);
+        picked[i].kubun = el.value;
+        picked[i].manual = true; // 自分で直した区分は、以降の自動付けで書き換えない
+        renderWork();
+      };
+    });
+  }
+
+  // 小さい画像を順番に作って、できたものから表示する
+  async function buildThumbs() {
+    const my = pickSeq;
+    const all = picked.slice();
+    let n = 0;
+    for (const p of all) {
+      if (my !== pickSeq) return;
+      if (p.thumb || p.thumbTried) continue;
+      p.thumbTried = true;
+      p.thumb = await makeThumb(p.file);
+      // 枚数が多いときに画面の作り直しが重くならないよう、数枚ごとにまとめて表示する
+      if (my === pickSeq && (++n % 4 === 0)) renderWork();
+    }
+    if (my === pickSeq) renderWork();
+  }
+
+  // ---------- 送信 ----------
+  async function queuePicked(withWork) {
     const sel = $("site-select");
     const siteId = sel.value;
     const siteName = sel.options[sel.selectedIndex].text;
     if (!siteId || !picked.length) return;
     ls.set(LS_SITE, siteId);
     $("send-btn").disabled = true;
+    $("send-plain").classList.add("hidden");
     show($("send-msg"), "ok", "端末に保存しています…");
     const bid = batchId();
-    let added = 0, dup = 0;
-    for (const f of picked) {
-      const hash = await sha256(f);
+    let added = 0, dup = 0, declared = 0;
+    for (const p of picked) {
+      const hash = await sha256(p.file);
       if (await qHasSha(hash)) { dup++; continue; } // 同じ写真が未送信で残っている
+      const work = withWork ? p.work : "";
+      const kubun = withWork ? (work && work !== OTHER ? p.kubun : "") : "";
       // File をそのまま入れると iOS で読めなくなることがあるため Blob に複製して保存
-      const blob = new Blob([await f.arrayBuffer()], { type: mimeOf(f) });
-      await qPut({ id: uid(), batchId: bid, siteId, siteName, fileName: f.name, mimeType: mimeOf(f), size: f.size,
-        lastModified: f.lastModified || null, sha256: hash, blob, status: "pending", attempts: 0, lastError: "", createdAt: Date.now() });
+      const blob = new Blob([await p.file.arrayBuffer()], { type: mimeOf(p.file) });
+      await qPut({
+        id: uid(), batchId: bid, siteId, siteName, fileName: p.name, mimeType: mimeOf(p.file), size: p.size,
+        lastModified: p.file.lastModified || null, shotAt: p.shotAt, work: work, kubun: kubun,
+        sha256: hash, blob, status: "pending", attempts: 0, lastError: "", createdAt: Date.now()
+      });
+      if (work) { declAdd(siteId, { sha: hash, work: work, kubun: kubun, at: Date.now(), sent: false }); declared++; }
       added++;
     }
     picked = [];
+    lastTapped = -1;
     $("file-input").value = "";
     $("pick-info").textContent = "まだ選んでいません";
-    show($("send-msg"), "ok", added + "枚を端末に保存しました" + (dup ? "（" + dup + "枚は未送信の写真と同じため省きました）" : "") + "。電波があれば順に送信します。");
+    renderWork();
+    show($("send-msg"), "ok", added + "枚を端末に保存しました" + (dup ? "（" + dup + "枚は未送信の写真と同じため省きました）" : "") +
+      (declared ? "。うち" + declared + "枚に作業を付けました" : "") + "。電波があれば順に送信します。");
+    renderProgress();          // 電波がなくても、ここで過不足の表示が変わる
     await refreshQueue();
     sync();
   }
 
-  // ---------- 送信処理 ----------
   let syncing = false;
   let lastResult = null; // {saved, duplicate, failed, offline}
   async function sync() {
@@ -236,10 +535,15 @@
     for (const item of items) {
       try {
         const data = await toBase64(item.blob);
-        const res = await api({ action: "upload", key, batchId: item.batchId, siteId: item.siteId, fileName: item.fileName,
-          mimeType: item.mimeType, size: item.size, lastModified: item.lastModified, sha256: item.sha256, data }, 180000);
+        const res = await api({
+          action: "upload", key, batchId: item.batchId, siteId: item.siteId, fileName: item.fileName,
+          mimeType: item.mimeType, size: item.size, lastModified: item.lastModified,
+          shotAt: item.shotAt || null, work: item.work || "", kubun: item.kubun || "",
+          sha256: item.sha256, data
+        }, 180000);
         if (res.ok) {
           res.status === "duplicate" ? r.duplicate++ : r.saved++;
+          declSent(item.siteId, item.sha256);
           await qDel(item.id);
         } else if (res.error === "unauthorized") {
           needKey("送信キーが無効です。写真は端末に残っています。");
@@ -258,13 +562,15 @@
     syncing = false;
     lastResult = r;
     await refreshQueue();
+    if (r.saved || r.duplicate) await refreshProgress(); // 送れたら、事務所の集計も取り直す
   }
 
   async function refreshQueue() {
     const items = (await qAll()).sort((a, b) => a.createdAt - b.createdAt);
     $("pending-count").textContent = items.length + " 枚";
     $("queue-list").innerHTML = items.slice(0, 50).map((i) =>
-      "<li><span>" + escapeHtml(i.fileName) + "</span><span>" + (i.status === "error" ? '<span style="color:var(--err)">再送待ち</span>' : "未送信") + "</span></li>").join("");
+      "<li><span>" + escapeHtml(i.fileName) + (i.work ? "（" + escapeHtml(i.work) + (i.kubun ? "・" + escapeHtml(i.kubun) : "") + "）" : "") +
+      "</span><span>" + (i.status === "error" ? '<span style="color:var(--err)">再送待ち</span>' : "未送信") + "</span></li>").join("");
     const r = lastResult;
     if (syncing) return;
     if (!items.length && r && (r.saved || r.duplicate)) {
@@ -291,15 +597,46 @@
     }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     updateNet();
-    window.addEventListener("online", () => { updateNet(); loadSites(); sync(); loadResult(); });
+    window.addEventListener("online", () => { updateNet(); loadSites(); sync(); loadResult(); refreshProgress(); });
     window.addEventListener("offline", () => { updateNet(); refreshQueue(); });
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { sync(); loadResult(); } });
     setInterval(sync, CFG.RETRY_INTERVAL_MS);
 
-    $("file-input").addEventListener("change", onPick);
-    $("site-select").addEventListener("change", () => { updateSendBtn(); ls.set(LS_SITE, $("site-select").value); loadResult(); });
-    $("send-btn").addEventListener("click", onSend);
+    $("file-input").addEventListener("change", (e) => { onPick(e).then(buildThumbs); });
+    $("site-select").addEventListener("change", () => {
+      updateSendBtn(); ls.set(LS_SITE, $("site-select").value);
+      renderWorkOptions(); renderWork(); renderProgress(); loadResult(); refreshProgress();
+    });
+    $("send-btn").addEventListener("click", () => queuePicked(true));
+    $("send-plain").addEventListener("click", () => queuePicked(false));
     $("retry-btn").addEventListener("click", sync);
+
+    $("w-all").addEventListener("click", () => { picked.forEach((p) => { p.sel = true; }); renderWork(); });
+    $("w-none").addEventListener("click", () => { picked.forEach((p) => { p.sel = false; }); lastTapped = -1; renderWork(); });
+    // 2枚タップしたあとに押すと、その間の写真もまとめて選べる
+    $("w-range").addEventListener("click", () => {
+      const idx = picked.map((p, i) => (p.sel ? i : -1)).filter((i) => i >= 0);
+      if (idx.length < 2) { show($("send-msg"), "warn", "写真を2枚タップしてから「間をぜんぶ選ぶ」を押してください。"); return; }
+      for (let i = idx[0]; i <= idx[idx.length - 1]; i++) picked[i].sel = true;
+      show($("send-msg"), "", "");
+      renderWork();
+    });
+    $("w-set").addEventListener("click", () => {
+      const w = $("w-work").value;
+      if (!w) { show($("send-msg"), "warn", "先に作業を選んでください。"); return; }
+      const touched = {};
+      picked.forEach((p) => {
+        if (!p.sel) return;
+        if (p.work) touched[p.work] = true;
+        p.work = w; p.kubun = ""; p.manual = false; p.sel = false;
+      });
+      touched[w] = true;
+      Object.keys(touched).forEach(autoKubun);
+      lastTapped = -1;
+      show($("send-msg"), "", "");
+      renderWork();
+    });
+
     $("key-btn").addEventListener("click", async () => {
       const k = $("key-input").value.trim();
       if (!k) return;
@@ -307,10 +644,11 @@
       try {
         const r = await api({ action: "sites", key: k });
         if (!r.ok) { show($("key-msg"), "err", "送信キーが違います"); return; }
-        ls.set(LS_KEY, k); ls.set(LS_USER, r.user || ""); ls.set(LS_SITES, JSON.stringify(r.sites || []));
+        ls.set(LS_KEY, k); ls.set(LS_USER, r.user || "");
+        jset(LS_SITES, (r.sites || []).map((s) => { if (s.required) jset(LS_REQ + s.id, s.required); return { id: s.id, name: s.name, detail: s.detail }; }));
         $("key-input").value = "";
         $("key-card").classList.add("hidden"); $("send-card").classList.remove("hidden");
-        renderSites(); sync();
+        renderSites(); renderWorkOptions(); renderProgress(); refreshProgress(); sync();
       } catch (e) { show($("key-msg"), "err", "通信できません。電波のある場所で設定してください。"); }
     });
     $("reset-key").addEventListener("click", (e) => {
@@ -319,8 +657,11 @@
       needKey(""); renderSites();
     });
 
-    if (ls.get(LS_KEY)) { $("send-card").classList.remove("hidden"); renderSites(); loadSites(); loadResult(); }
-    else needKey("");
+    if (ls.get(LS_KEY)) {
+      $("send-card").classList.remove("hidden");
+      renderSites(); renderWorkOptions(); renderProgress();
+      loadSites(); loadResult(); refreshProgress();
+    } else needKey("");
     await refreshQueue();
     sync();
   }
