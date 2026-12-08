@@ -1,7 +1,10 @@
-/* 国有林 現場写真送信（試作 v4）
- * 流れ：写真を選ぶ →（任意で作業を付ける）→ まず端末内(IndexedDB)に保存 → 1枚ずつ送信 → 成功したら端末から消す
+/* 国有林 現場写真送信（試作 v5）
+ * 流れ①（おすすめ）：現場を選ぶ → 足りない項目のボタンを押す → 写真を選ぶ → 送る
+ *   … ボタン1つで作業と区分の両方が決まるため、区分が空欄にならない。
+ * 流れ②（v4までの流れ）：写真をまとめて選ぶ →（任意で作業を付ける）→ 送る
+ * どちらも、まず端末内(IndexedDB)に保存 → 1枚ずつ送信 → 成功したら端末から消す。
  * 電波がない・送信失敗のときは端末に残り、通信復帰・画面表示・定期タイマーで自動再送する。
- * v4：送信ボタンを押した時点で、端末の中だけで「撮れている／足りない」を計算して表示する（電波なしでも動く）。
+ * 送信ボタンを押した時点で、端末の中だけで過不足を計算し直す（電波なしでも表示が変わる）。
  */
 (function () {
   "use strict";
@@ -10,6 +13,7 @@
   const LS_USER = "kokuyurin.user";
   const LS_SITES = "kokuyurin.sites";
   const LS_SITE = "kokuyurin.lastSite";
+  const LS_MODE = "kokuyurin.mode";        // 最後に使っていた画面
   const LS_RESULT = "kokuyurin.result.";   // 事務所が共有した結果
   const LS_REQ = "kokuyurin.req.";         // 現場ごとの必要写真
   const LS_PROG = "kokuyurin.prog.";       // サーバーから最後に受け取った集計
@@ -172,6 +176,17 @@
     } catch (e) { return ""; }
   }
 
+  // 選ばれたファイルを確かめる（枚数・大きさ・種類）。はじいた理由も返す
+  function checkFiles(files) {
+    const msgs = [];
+    let ok = files.filter(isImage);
+    if (ok.length < files.length) msgs.push((files.length - ok.length) + "件は写真ではないため除きました");
+    const big = ok.filter((f) => f.size > CFG.MAX_BYTES);
+    if (big.length) { ok = ok.filter((f) => f.size <= CFG.MAX_BYTES); msgs.push(big.length + "枚は" + mb(CFG.MAX_BYTES) + "を超えるため除きました"); }
+    if (ok.length > CFG.MAX_FILES) { msgs.push("最大" + CFG.MAX_FILES + "枚までです。先頭の" + CFG.MAX_FILES + "枚を使います"); ok = ok.slice(0, CFG.MAX_FILES); }
+    return { ok: ok, msgs: msgs };
+  }
+
   // ---------- 通信 ----------
   // Apps Script はプリフライト不要な text/plain で送る（CORSで弾かれないため）
   // 電波が弱く応答が返らないときは時間切れで打ち切り、写真は端末に残す
@@ -209,7 +224,7 @@
         jset(LS_SITES, sites);
         renderSites();
         renderWorkOptions();
-        renderProgress();
+        renderAll();
       } else if (r.error === "unauthorized") {
         needKey("送信キーが無効になっています。事務所に確認してください。");
       }
@@ -296,14 +311,15 @@
   // ---------- その場の過不足 ----------
   async function refreshProgress() {
     const key = ls.get(LS_KEY), site = currentSite();
-    if (!key || !site) { renderProgress(); return; }
+    if (!key || !site) { renderAll(); return; }
     try {
       const r = await api({ action: "progress", key, siteId: site });
-      if (r.ok) { jset(LS_PROG + site, { at: r.at, items: r.items || [] }); declPrune(site); }
+      if (r.ok) { jset(LS_PROG + site, { at: r.at, items: r.items || [], unclassified: r.unclassified || 0 }); declPrune(site); }
     } catch (e) { /* 電波なし：前回受け取った集計のまま */ }
-    renderProgress();
+    renderAll();
   }
   // 「サーバーから最後に受け取った集計」＋「まだ送っていない（または集計に入っていない）自分の申告」
+  // 現場の表示は2つだけ：✔撮影済み ／ ✖未撮影。事務所が確認済みにした項目には小さい印を付ける。
   function computeProgress(site) {
     const req = requiredOf(site);
     if (!req.length) return null;
@@ -314,10 +330,16 @@
       const mine = decl.filter((d) => d.work === it.work && d.kubun === it.kubun).length;
       const confirmed = b.confirmed || 0;
       const waiting = (b.pending || 0) + mine;
-      const status = confirmed >= it.need ? "確認済み" : (confirmed + waiting >= it.need ? "撮影済み" : "不足");
-      return { work: it.work, kubun: it.kubun, need: it.need, confirmed: confirmed, waiting: waiting, status: status };
+      return {
+        work: it.work, kubun: it.kubun, need: it.need, confirmed: confirmed, waiting: waiting,
+        taken: confirmed + waiting >= it.need,         // ✔ 撮影済み（現場申告・候補・事務確認済みをすべて含む）
+        officeOk: confirmed >= it.need                 // 事務所が確認済みにした（小さい印）
+      };
     });
-    return { at: base ? base.at : null, items: items };
+    // 過不足に数えていない写真（区分が未選択、または作業なしで送ったもの）
+    const mineUnc = decl.filter((d) => !d.work || (d.work !== OTHER && !d.kubun)).length;
+    const unc = ((base && base.unclassified) || 0) + mineUnc;
+    return { at: base ? base.at : null, items: items, unclassified: unc };
   }
   function renderProgress() {
     const site = currentSite();
@@ -325,37 +347,106 @@
     const card = $("progress-card");
     if (!p) { card.classList.add("hidden"); return; }
     card.classList.remove("hidden");
-    const n = (s) => p.items.filter((i) => i.status === s).length;
-    $("prog-pills").innerHTML = '<span class="pill ok">確認済み ' + n("確認済み") + '</span>' +
-      '<span class="pill off">撮影済み ' + n("撮影済み") + '</span>' +
-      '<span class="pill err">不足 ' + n("不足") + "</span>";
-    $("prog-note").textContent = "必要 " + p.items.length + "項目。" +
-      (p.at ? "事務所に届いている分（" + hhmm(new Date(p.at).getTime()) + " 時点）に、この端末からまだ送れていない分を足しています。"
-            : "事務所の集計をまだ受け取っていません。この端末で送った分だけ数えています。");
-
-    // 作業ごとにまとめて並べる。画面が長くなりすぎないよう、開くのは「この現場で撮った作業」だけ
-    //   ① 撮ったが足りない作業（開く）② 撮り終えて確認待ちの作業（開く）
-    //   ③ まだ1枚も撮っていない作業（すべて不足。1行にたたむ）④ そろった作業（たたむ）
-    const works = [];
-    p.items.forEach((i) => { let w = works.find((x) => x.work === i.work); if (!w) { w = { work: i.work, items: [] }; works.push(w); } w.items.push(i); });
-    works.forEach((w) => {
-      w.ng = w.items.filter((i) => i.status === "不足").length;
-      w.ck = w.items.filter((i) => i.status === "撮影済み").length;
-      w.started = w.items.some((i) => i.confirmed > 0 || i.waiting > 0);
-      w.rank = w.started ? (w.ng ? 0 : (w.ck ? 1 : 3)) : 2;
-    });
-    works.sort((a, b) => (a.rank - b.rank) || (b.ng - a.ng) || a.work.localeCompare(b.work));
-    const cls = { "確認済み": "k-ok", "撮影済み": "k-ck", "不足": "k-ng" };
-    const label = { "確認済み": "確認済み", "撮影済み": "撮影済み（確認待ち）", "不足": "不足" };
-    $("prog-list").innerHTML = works.map((w) => {
-      const head = w.ng ? '<span style="color:var(--err)">不足 ' + w.ng + "</span>"
-        : (w.ck ? '<span style="color:var(--warn)">確認待ち ' + w.ck + "</span>" : '<span style="color:var(--green)">そろいました</span>');
-      return '<details class="wg"' + (w.rank <= 1 ? " open" : "") + '><summary><span>' + escapeHtml(w.work) + "</span>" + head + "</summary><div>" +
-        w.items.map((i) => '<span class="kchip ' + cls[i.status] + '">' + escapeHtml(i.kubun) + "：" + label[i.status] + "</span>").join("") + "</div></details>";
-    }).join("");
+    const done = p.items.filter((i) => i.taken).length;
+    const rest = p.items.length - done;
+    $("prog-rest").textContent = rest;
+    $("prog-done").textContent = done;
+    $("prog-total").textContent = p.items.length;
+    $("prog-pills").innerHTML = '<span class="pill ok">✔ 撮影済み ' + done + '</span><span class="pill err">✖ 未撮影 ' + rest + "</span>";
+    $("prog-pills").classList.remove("hidden");
+    const unc = $("prog-unc");
+    if (p.unclassified > 0) {
+      unc.textContent = "過不足に数えていない写真：" + p.unclassified + "枚（事務所で確認後に反映）";
+      unc.classList.remove("hidden");
+    } else unc.classList.add("hidden");
+    $("prog-note").textContent = p.at
+      ? "事務所に届いている分（" + hhmm(new Date(p.at).getTime()) + " 時点）に、この端末からまだ送れていない分を足しています。"
+      : "事務所の集計をまだ受け取っていません。この端末で送った分だけ数えています。";
   }
 
-  // ---------- 写真選択 ----------
+  // ---------- 足りないものから撮る ----------
+  let shortTarget = null;   // {work, kubun}
+  let shortFiles = [];      // [{file,name,size,shotAt}]
+
+  function renderShort() {
+    const site = currentSite();
+    const p = site ? computeProgress(site) : null;
+    const list = $("short-list"), doneWrap = $("done-wrap");
+    if (!p) {
+      list.innerHTML = '<p class="note" style="margin-top:12px">この現場の必要写真が登録されていません。「まとめて送る」からお送りください。</p>';
+      doneWrap.classList.add("hidden");
+      $("short-send").innerHTML = "";
+      return;
+    }
+    const grp = (items, cls) => {
+      const works = [];
+      items.forEach((i) => { let w = works.find((x) => x.work === i.work); if (!w) { w = { work: i.work, items: [] }; works.push(w); } w.items.push(i); });
+      return works.map((w) => '<div class="wgrp"><h3>' + escapeHtml(w.work) + "</h3>" + w.items.map((i) =>
+        '<button class="ib ' + cls + '" data-w="' + escapeHtml(i.work) + '" data-k="' + escapeHtml(i.kubun) + '">' +
+        '<span class="mk">' + (i.taken ? "✔" : "✖") + '</span><span class="nm">' + escapeHtml(i.kubun) +
+        (i.officeOk ? '<span class="ofc">事務確認済み</span>' : "") + '</span>' +
+        '<span class="st">' + (i.taken ? "撮影済み" : "未撮影") + "</span></button>").join("") + "</div>").join("");
+    };
+    const ng = p.items.filter((i) => !i.taken);
+    const ok = p.items.filter((i) => i.taken);
+    list.innerHTML = ng.length ? grp(ng, "ng")
+      : '<div class="msg ok" style="font-size:18px;font-weight:700">必要な写真はすべて撮影済みです。</div>';
+    if (ok.length) {
+      doneWrap.classList.remove("hidden");
+      $("done-sum").textContent = "撮影済みの項目 " + ok.length + " 件（追加で撮るときはこちら）";
+      $("done-list").innerHTML = grp(ok, "done");
+    } else doneWrap.classList.add("hidden");
+    $("short-block").querySelectorAll(".ib").forEach((el) => { el.onclick = () => pickFor(el.dataset.w, el.dataset.k); });
+    renderShortSend();
+  }
+  function pickFor(work, kubun) {
+    shortTarget = { work: work, kubun: kubun };
+    shortFiles = [];
+    renderShortSend();
+    const inp = $("short-file");
+    inp.value = "";
+    inp.click();
+  }
+  function renderShortSend() {
+    const box = $("short-send");
+    if (!shortTarget || !shortFiles.length) { box.innerHTML = ""; return; }
+    const n = shortFiles.length;
+    box.innerHTML = '<div class="sendbar"><p>「' + escapeHtml(shortTarget.work) + "／" + escapeHtml(shortTarget.kubun) + "」として " + n + "枚 を送ります</p>" +
+      '<button class="btn" id="short-go">この' + n + '枚を送る</button>' +
+      '<button class="btn sub" id="short-cancel" style="margin-top:8px">やめる</button><div id="short-msg"></div></div>';
+    $("short-go").onclick = sendShort;
+    $("short-cancel").onclick = () => { shortTarget = null; shortFiles = []; renderShortSend(); };
+  }
+  async function onShortPick(e) {
+    const files = Array.from(e.target.files || []);
+    if (!shortTarget || !files.length) return;
+    const c = checkFiles(files);
+    const list = [];
+    for (const f of c.ok) {
+      const s = await shotAtOf(f);
+      list.push({ file: f, name: f.name, size: f.size, shotAt: s.at, work: shortTarget.work, kubun: shortTarget.kubun });
+    }
+    shortFiles = list;
+    renderShortSend();
+    if (c.msgs.length && $("short-msg")) show($("short-msg"), "warn", c.msgs.join("<br>"));
+    const bar = $("short-send");
+    if (bar.scrollIntoView) bar.scrollIntoView({ block: "center" });
+  }
+  async function sendShort() {
+    const sel = $("site-select");
+    if (!sel.value || !shortFiles.length) return;
+    const go = $("short-go");
+    if (go) go.disabled = true;
+    const r = await enqueue(sel.value, sel.options[sel.selectedIndex].text, shortFiles);
+    shortTarget = null; shortFiles = [];
+    $("short-file").value = "";
+    renderAll();                 // 電波がなくても、ここでボタンが「撮影済み」に変わる
+    show($("send-msg"), "ok", r.added + "枚を端末に保存しました。電波があれば順に送信します。");
+    await refreshQueue();
+    sync();
+  }
+
+  // ---------- 写真選択（まとめて送る） ----------
   let picked = [];     // {file, name, size, shotAt, shotFrom, work, kubun, manual, sel, thumb}
   let lastTapped = -1;
   let pickSeq = 0;     // 選び直したときに、前回の読み取り結果で上書きしないための番号
@@ -363,21 +454,18 @@
     const ready = !!($("site-select").value && picked.length);
     $("send-btn").disabled = !ready;
     $("send-plain").classList.toggle("hidden", !picked.length);
+    $("plain-note").classList.toggle("hidden", !picked.length);
   }
 
   async function onPick(e) {
     const my = ++pickSeq;
     const files = Array.from(e.target.files || []);
-    const msgs = [];
-    let ok = files.filter(isImage);
-    if (ok.length < files.length) msgs.push((files.length - ok.length) + "件は写真ではないため除きました");
-    const big = ok.filter((f) => f.size > CFG.MAX_BYTES);
-    if (big.length) { ok = ok.filter((f) => f.size <= CFG.MAX_BYTES); msgs.push(big.length + "枚は" + mb(CFG.MAX_BYTES) + "を超えるため除きました"); }
-    if (ok.length > CFG.MAX_FILES) { msgs.push("最大" + CFG.MAX_FILES + "枚までです。先頭の" + CFG.MAX_FILES + "枚を使います"); ok = ok.slice(0, CFG.MAX_FILES); }
+    const c = checkFiles(files);
+    const ok = c.ok;
 
     const total = ok.reduce((a, f) => a + f.size, 0);
     $("pick-info").textContent = ok.length ? ok.length + "枚選択中（合計 " + mb(total) + "）・撮影日時を読んでいます…" : "まだ選んでいません";
-    show($("send-msg"), "warn", msgs.join("<br>"));
+    show($("send-msg"), "warn", c.msgs.join("<br>"));
 
     // 撮影日時を読んで、撮影順に並べる
     const list = [];
@@ -390,6 +478,7 @@
     list.sort((a, b) => a.shotAt - b.shotAt || a.name.localeCompare(b.name));
     picked = list;
     lastTapped = -1;
+    clearConfirm();
     const exifN = list.filter((p) => p.shotFrom === "exif").length;
     $("pick-info").textContent = ok.length
       ? ok.length + "枚選択中（合計 " + mb(total) + "）・撮影順に並べました" + (exifN < ok.length ? "（" + (ok.length - exifN) + "枚は撮影日時が無いため、端末の日時を使います）" : "")
@@ -408,7 +497,7 @@
 
   // 区分の自動付け（事務側と同じ決まり）：同じ作業の写真を撮影順に並べる
   //   枚数と区分の数が同じ → 順番どおり ／ 区分が1つ → それ ／ 3区分で2枚以上 → 最初＝作業前・最後＝作業完了・間＝作業中
-  //   それ以外は空欄にして、事務側で決めてもらう
+  //   それ以外は空欄にして、現場でワンタップで選べるようにする
   function autoKubun(work) {
     if (!work || work === OTHER) return;
     const list = kubunList(currentSite(), work);
@@ -424,6 +513,10 @@
     });
   }
 
+  // 過不足に数えられない写真（作業なし、または区分が空欄）
+  function unsetList() { return picked.filter((p) => !p.work || (p.work !== OTHER && !p.kubun)); }
+  function needKubunList() { return picked.filter((p) => p.work && p.work !== OTHER && !p.kubun); }
+
   function renderWork() {
     const block = $("work-block");
     const site = currentSite();
@@ -431,6 +524,7 @@
       block.classList.add("hidden");
       $("send-head").textContent = "3. 送る";
       $("w-grid").innerHTML = "";
+      $("kubun-warn").classList.add("hidden");
       return;
     }
     block.classList.remove("hidden");
@@ -438,15 +532,26 @@
     const selN = picked.filter((p) => p.sel).length;
     $("w-count").textContent = selN + "枚選択中";
     $("w-set").disabled = !selN;
+
+    const need = needKubunList().length;
+    const warn = $("kubun-warn");
+    if (need) {
+      warn.innerHTML = "区分を選んでください<span>" + need + "枚の写真が区分なしです。下のオレンジ色の枠から、ワンタップで選べます。</span>";
+      warn.classList.remove("hidden");
+    } else warn.classList.add("hidden");
+
     $("w-grid").innerHTML = picked.map((p, i) => {
       const ks = p.work && p.work !== OTHER ? kubunList(site, p.work) : [];
-      return '<div class="ti' + (p.sel ? " on" : "") + '" data-i="' + i + '" data-name="' + escapeHtml(p.name) + '" title="' + escapeHtml(p.name) + '">' +
+      const needK = !!(p.work && p.work !== OTHER && !p.kubun);
+      return '<div class="ti' + (p.sel ? " on" : "") + (needK ? " need" : "") + '" data-i="' + i + '" data-name="' + escapeHtml(p.name) + '" title="' + escapeHtml(p.name) + '">' +
         '<div class="ph" data-i="' + i + '" style="' + (p.thumb ? "background-image:url('" + p.thumb + "')" : "") + '">' +
         (p.thumb ? "" : '<span class="no">' + escapeHtml(p.name) + "</span>") +
         '<span class="num">' + (i + 1) + "</span>" + (p.sel ? '<span class="tick">✓</span>' : "") + "</div>" +
         '<div class="lb">' + (p.work ? '<div class="wk" title="' + escapeHtml(p.work) + '">' + escapeHtml(p.work) + "</div>" : '<div class="none">作業なし</div>') +
-        (ks.length ? '<select data-i="' + i + '">' + '<option value="">（区分なし）</option>' +
-          ks.map((k) => '<option value="' + escapeHtml(k) + '"' + (k === p.kubun ? " selected" : "") + ">" + escapeHtml(k) + "</option>").join("") + "</select>" : "") +
+        (needK
+          ? '<div class="kb">' + ks.map((k) => '<button type="button" data-i="' + i + '" data-k="' + escapeHtml(k) + '">' + escapeHtml(k) + "</button>").join("") + "</div>"
+          : (ks.length ? '<select data-i="' + i + '">' + '<option value="">（区分なし）</option>' +
+            ks.map((k) => '<option value="' + escapeHtml(k) + '"' + (k === p.kubun ? " selected" : "") + ">" + escapeHtml(k) + "</option>").join("") + "</select>" : "")) +
         "</div></div>";
     }).join("");
     $("w-grid").querySelectorAll(".ph").forEach((el) => el.onclick = () => {
@@ -455,12 +560,21 @@
       lastTapped = i;
       renderWork();
     });
+    $("w-grid").querySelectorAll(".kb button").forEach((el) => el.onclick = (ev) => {
+      ev.stopPropagation();
+      const i = Number(el.dataset.i);
+      picked[i].kubun = el.dataset.k;
+      picked[i].manual = true;
+      clearConfirm();
+      renderWork();
+    });
     $("w-grid").querySelectorAll("select").forEach((el) => {
       el.onclick = (ev) => ev.stopPropagation();
       el.onchange = () => {
         const i = Number(el.dataset.i);
         picked[i].kubun = el.value;
         picked[i].manual = true; // 自分で直した区分は、以降の自動付けで書き換えない
+        clearConfirm();
         renderWork();
       };
     });
@@ -483,42 +597,72 @@
   }
 
   // ---------- 送信 ----------
-  async function queuePicked(withWork) {
-    const sel = $("site-select");
-    const siteId = sel.value;
-    const siteName = sel.options[sel.selectedIndex].text;
-    if (!siteId || !picked.length) return;
+  // 端末内に保存して、自分の申告として記録する（送信前でも過不足に反映するため）
+  async function enqueue(siteId, siteName, list) {
     ls.set(LS_SITE, siteId);
-    $("send-btn").disabled = true;
-    $("send-plain").classList.add("hidden");
-    show($("send-msg"), "ok", "端末に保存しています…");
     const bid = batchId();
-    let added = 0, dup = 0, declared = 0;
-    for (const p of picked) {
+    let added = 0, dup = 0, declared = 0, unc = 0;
+    for (const p of list) {
       const hash = await sha256(p.file);
       if (await qHasSha(hash)) { dup++; continue; } // 同じ写真が未送信で残っている
-      const work = withWork ? p.work : "";
-      const kubun = withWork ? (work && work !== OTHER ? p.kubun : "") : "";
       // File をそのまま入れると iOS で読めなくなることがあるため Blob に複製して保存
       const blob = new Blob([await p.file.arrayBuffer()], { type: mimeOf(p.file) });
       await qPut({
         id: uid(), batchId: bid, siteId, siteName, fileName: p.name, mimeType: mimeOf(p.file), size: p.size,
-        lastModified: p.file.lastModified || null, shotAt: p.shotAt, work: work, kubun: kubun,
+        lastModified: p.file.lastModified || null, shotAt: p.shotAt, work: p.work || "", kubun: p.kubun || "",
         sha256: hash, blob, status: "pending", attempts: 0, lastError: "", createdAt: Date.now()
       });
-      if (work) { declAdd(siteId, { sha: hash, work: work, kubun: kubun, at: Date.now(), sent: false }); declared++; }
+      declAdd(siteId, { sha: hash, work: p.work || "", kubun: p.kubun || "", at: Date.now(), sent: false });
+      if (p.work && (p.work === OTHER || p.kubun)) declared++; else unc++;
       added++;
     }
+    return { added: added, dup: dup, declared: declared, unc: unc };
+  }
+
+  async function queuePicked(withWork) {
+    const sel = $("site-select");
+    const siteId = sel.value;
+    if (!siteId || !picked.length) return;
+    $("send-btn").disabled = true;
+    $("send-plain").classList.add("hidden");
+    clearConfirm();
+    show($("send-msg"), "ok", "端末に保存しています…");
+    const list = picked.map((p) => ({
+      file: p.file, name: p.name, size: p.size, shotAt: p.shotAt,
+      work: withWork ? p.work : "", kubun: withWork ? (p.work && p.work !== OTHER ? p.kubun : "") : ""
+    }));
+    const r = await enqueue(siteId, sel.options[sel.selectedIndex].text, list);
     picked = [];
     lastTapped = -1;
     $("file-input").value = "";
     $("pick-info").textContent = "まだ選んでいません";
     renderWork();
-    show($("send-msg"), "ok", added + "枚を端末に保存しました" + (dup ? "（" + dup + "枚は未送信の写真と同じため省きました）" : "") +
-      (declared ? "。うち" + declared + "枚に作業を付けました" : "") + "。電波があれば順に送信します。");
-    renderProgress();          // 電波がなくても、ここで過不足の表示が変わる
+    show($("send-msg"), "ok", r.added + "枚を端末に保存しました" + (r.dup ? "（" + r.dup + "枚は未送信の写真と同じため省きました）" : "") +
+      (r.declared ? "。うち" + r.declared + "枚に作業と区分が付いています" : "") +
+      (r.unc ? "。" + r.unc + "枚は過不足に数えていません（事務所で確認後に反映）" : "") + "。電波があれば順に送信します。");
+    renderAll();               // 電波がなくても、ここで過不足の表示が変わる
     await refreshQueue();
     sync();
+  }
+
+  // 区分が未選択のまま送ろうとしたときの確認（送信は止めない）
+  function clearConfirm() { $("send-confirm").innerHTML = ""; }
+  function askConfirm(n) {
+    $("send-confirm").innerHTML = '<div class="warnbox">区分が未選択の写真 ' + n + "枚は、過不足に数えられません" +
+      "<span>このまま送っても保存されます。事務所の確認後に反映されます。</span></div>" +
+      '<button class="btn" id="cf-pick" style="margin-bottom:8px">区分を選ぶ</button>' +
+      '<button class="btn sub" id="cf-go" style="margin-bottom:10px">このまま送る</button>';
+    $("cf-pick").onclick = () => {
+      clearConfirm();
+      const first = $("w-grid").querySelector(".ti.need") || $("kubun-warn");
+      if (first && first.scrollIntoView) first.scrollIntoView({ block: "center" });
+    };
+    $("cf-go").onclick = () => { clearConfirm(); queuePicked(true); };
+  }
+  function onSendClick() {
+    const n = unsetList().length;
+    if (n > 0 && !$("send-confirm").innerHTML) { askConfirm(n); return; }
+    queuePicked(true);
   }
 
   let syncing = false;
@@ -584,6 +728,18 @@
     }
   }
 
+  function renderAll() { renderProgress(); renderShort(); }
+
+  function setMode(m) {
+    ls.set(LS_MODE, m);
+    const short = m !== "bulk";
+    $("tab-short").classList.toggle("on", short);
+    $("tab-bulk").classList.toggle("on", !short);
+    $("short-block").classList.toggle("hidden", !short);
+    $("bulk-block").classList.toggle("hidden", short);
+    if (short) renderShort();
+  }
+
   function updateNet() {
     const p = $("net-pill");
     if (navigator.onLine) { p.textContent = "通信あり"; p.className = "pill"; }
@@ -602,12 +758,17 @@
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { sync(); loadResult(); } });
     setInterval(sync, CFG.RETRY_INTERVAL_MS);
 
+    $("tab-short").addEventListener("click", () => setMode("short"));
+    $("tab-bulk").addEventListener("click", () => setMode("bulk"));
+    $("short-file").addEventListener("change", (e) => { onShortPick(e); });
+
     $("file-input").addEventListener("change", (e) => { onPick(e).then(buildThumbs); });
     $("site-select").addEventListener("change", () => {
       updateSendBtn(); ls.set(LS_SITE, $("site-select").value);
-      renderWorkOptions(); renderWork(); renderProgress(); loadResult(); refreshProgress();
+      shortTarget = null; shortFiles = [];
+      renderWorkOptions(); renderWork(); renderAll(); loadResult(); refreshProgress();
     });
-    $("send-btn").addEventListener("click", () => queuePicked(true));
+    $("send-btn").addEventListener("click", onSendClick);
     $("send-plain").addEventListener("click", () => queuePicked(false));
     $("retry-btn").addEventListener("click", sync);
 
@@ -616,7 +777,7 @@
     // 2枚タップしたあとに押すと、その間の写真もまとめて選べる
     $("w-range").addEventListener("click", () => {
       const idx = picked.map((p, i) => (p.sel ? i : -1)).filter((i) => i >= 0);
-      if (idx.length < 2) { show($("send-msg"), "warn", "写真を2枚タップしてから「間をぜんぶ選ぶ」を押してください。"); return; }
+      if (idx.length < 2) { show($("send-msg"), "warn", "写真を2枚タップしてから「間を選ぶ」を押してください。"); return; }
       for (let i = idx[0]; i <= idx[idx.length - 1]; i++) picked[i].sel = true;
       show($("send-msg"), "", "");
       renderWork();
@@ -633,6 +794,7 @@
       touched[w] = true;
       Object.keys(touched).forEach(autoKubun);
       lastTapped = -1;
+      clearConfirm();
       show($("send-msg"), "", "");
       renderWork();
     });
@@ -648,7 +810,7 @@
         jset(LS_SITES, (r.sites || []).map((s) => { if (s.required) jset(LS_REQ + s.id, s.required); return { id: s.id, name: s.name, detail: s.detail }; }));
         $("key-input").value = "";
         $("key-card").classList.add("hidden"); $("send-card").classList.remove("hidden");
-        renderSites(); renderWorkOptions(); renderProgress(); refreshProgress(); sync();
+        renderSites(); renderWorkOptions(); renderAll(); refreshProgress(); sync();
       } catch (e) { show($("key-msg"), "err", "通信できません。電波のある場所で設定してください。"); }
     });
     $("reset-key").addEventListener("click", (e) => {
@@ -657,9 +819,10 @@
       needKey(""); renderSites();
     });
 
+    setMode(ls.get(LS_MODE) === "bulk" ? "bulk" : "short");
     if (ls.get(LS_KEY)) {
       $("send-card").classList.remove("hidden");
-      renderSites(); renderWorkOptions(); renderProgress();
+      renderSites(); renderWorkOptions(); renderAll();
       loadSites(); loadResult(); refreshProgress();
     } else needKey("");
     await refreshQueue();
