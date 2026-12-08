@@ -1,6 +1,8 @@
-/* 国有林 現場写真送信（試作 v5）
+/* 国有林 現場写真送信（試作 v6）
  * 流れ①（おすすめ）：現場を選ぶ → 足りない項目のボタンを押す → 写真を選ぶ → 送る
  *   … ボタン1つで作業と区分の両方が決まるため、区分が空欄にならない。
+ *   v6：項目が多い現場（13項目以上）は「作業 → 区分」の2段階にする。
+ *       作業のボタンに「残り○」を出し、直前に送った作業を一番上に開いたままにする。
  * 流れ②（v4までの流れ）：写真をまとめて選ぶ →（任意で作業を付ける）→ 送る
  * どちらも、まず端末内(IndexedDB)に保存 → 1枚ずつ送信 → 成功したら端末から消す。
  * 電波がない・送信失敗のときは端末に残り、通信復帰・画面表示・定期タイマーで自動再送する。
@@ -18,7 +20,10 @@
   const LS_REQ = "kokuyurin.req.";         // 現場ごとの必要写真
   const LS_PROG = "kokuyurin.prog.";       // サーバーから最後に受け取った集計
   const LS_DECL = "kokuyurin.decl.";       // まだサーバーの集計に入っていない、自分の申告
+  const LS_LASTWORK = "kokuyurin.lastwork."; // 直前に送った作業（一番上に出す）
   const OTHER = "その他（必要写真にない作業）";
+  const ONE_STEP_MAX = 12;                 // この項目数までは、区分のボタンを最初から全部並べる
+  const SEQ = ["作業前", "作業中", "作業完了"];
 
   const $ = (id) => document.getElementById(id);
   const ls = {
@@ -240,9 +245,16 @@
     sel.innerHTML = '<option value="">現場を選んでください</option>' +
       sites.map((s) => '<option value="' + s.id + '"' + (s.id === last ? " selected" : "") + ">" +
         escapeHtml(s.name) + (s.detail ? "（" + escapeHtml(s.detail) + "）" : "") + "</option>").join("");
-    $("site-note").textContent = sites.length ? "" : "現場一覧を取得できていません。電波のある場所で一度開いてください。";
     $("user-pill").textContent = ls.get(LS_USER) ? ls.get(LS_USER) + " さん" : "未設定";
+    updateSiteNote();
     updateSendBtn();
+  }
+  // 選んでいる現場の補足を、ドロップダウンの下に全文で出す（長くても省略しない）
+  function updateSiteNote() {
+    const sites = jget(LS_SITES, []);
+    if (!sites.length) { $("site-note").textContent = "現場一覧を取得できていません。電波のある場所で一度開いてください。"; return; }
+    const s = sites.filter((x) => x.id === currentSite())[0];
+    $("site-note").textContent = s && s.detail ? s.detail : "";
   }
   function needKey(msg) {
     $("key-card").classList.remove("hidden");
@@ -330,10 +342,12 @@
       const mine = decl.filter((d) => d.work === it.work && d.kubun === it.kubun).length;
       const confirmed = b.confirmed || 0;
       const waiting = (b.pending || 0) + mine;
+      const need = it.need > 0 ? it.need : 1;
       return {
-        work: it.work, kubun: it.kubun, need: it.need, confirmed: confirmed, waiting: waiting,
-        taken: confirmed + waiting >= it.need,         // ✔ 撮影済み（現場申告・候補・事務確認済みをすべて含む）
-        officeOk: confirmed >= it.need                 // 事務所が確認済みにした（小さい印）
+        work: it.work, kubun: it.kubun, need: need, confirmed: confirmed, waiting: waiting,
+        taken: confirmed + waiting >= need,            // ✔ 撮影済み（現場申告・候補・事務確認済みをすべて含む）
+        remain: Math.max(0, need - (confirmed + waiting)), // あと何枚必要か（必要枚数が2以上のとき使う）
+        officeOk: confirmed >= need                    // 事務所が確認済みにした（小さい印）
       };
     });
     // 過不足に数えていない写真（区分が未選択、または作業なしで送ったもの）
@@ -367,35 +381,74 @@
   // ---------- 足りないものから撮る ----------
   let shortTarget = null;   // {work, kubun}
   let shortFiles = [];      // [{file,name,size,shotAt}]
+  let openWork = "";        // 2段階のとき、いま開いている作業
+
+  // 項目（区分）のボタン1つ分
+  function itemHtml(i, cls) {
+    const right = i.taken ? "撮影済み" : (i.need > 1 ? "残り" + i.remain + "枚" : "未撮影");
+    return '<button class="ib ' + cls + '" data-w="' + escapeHtml(i.work) + '" data-k="' + escapeHtml(i.kubun) + '">' +
+      '<span class="mk">' + (i.taken ? "✔" : "✖") + '</span><span class="nm">' + escapeHtml(i.kubun) +
+      (i.officeOk ? '<span class="ofc">事務確認済み</span>' : "") + "</span>" +
+      '<span class="st">' + right + "</span></button>";
+  }
+  // 作業のボタン1つ分（2段階のとき）。押すと、その作業の区分が開く
+  function workHtml(w, open) {
+    return '<button class="wb' + (w.rest ? "" : " done") + (open ? " open" : "") + '" data-wk="' + escapeHtml(w.work) + '">' +
+      '<span class="mk">' + (w.rest ? "✖" : "✔") + '</span><span class="nm">' + escapeHtml(w.work) + "</span>" +
+      '<span class="st">' + (w.rest ? "残り " + w.rest : "撮影済み") + "</span>" +
+      '<span class="ar">' + (open ? "▲" : "▼") + "</span></button>" +
+      (open ? '<div class="kwrap">' + w.items.map((i) => itemHtml(i, i.taken ? "done" : "ng")).join("") + "</div>" : "");
+  }
+  const ALL_DONE = '<div class="msg ok" style="font-size:18px;font-weight:700">必要な写真はすべて撮影済みです。</div>';
 
   function renderShort() {
     const site = currentSite();
     const p = site ? computeProgress(site) : null;
     const list = $("short-list"), doneWrap = $("done-wrap");
     if (!p) {
+      $("short-note").textContent = "";
       list.innerHTML = '<p class="note" style="margin-top:12px">この現場の必要写真が登録されていません。「まとめて送る」からお送りください。</p>';
       doneWrap.classList.add("hidden");
       $("short-send").innerHTML = "";
       return;
     }
-    const grp = (items, cls) => {
-      const works = [];
-      items.forEach((i) => { let w = works.find((x) => x.work === i.work); if (!w) { w = { work: i.work, items: [] }; works.push(w); } w.items.push(i); });
-      return works.map((w) => '<div class="wgrp"><h3>' + escapeHtml(w.work) + "</h3>" + w.items.map((i) =>
-        '<button class="ib ' + cls + '" data-w="' + escapeHtml(i.work) + '" data-k="' + escapeHtml(i.kubun) + '">' +
-        '<span class="mk">' + (i.taken ? "✔" : "✖") + '</span><span class="nm">' + escapeHtml(i.kubun) +
-        (i.officeOk ? '<span class="ofc">事務確認済み</span>' : "") + '</span>' +
-        '<span class="st">' + (i.taken ? "撮影済み" : "未撮影") + "</span></button>").join("") + "</div>").join("");
-    };
-    const ng = p.items.filter((i) => !i.taken);
-    const ok = p.items.filter((i) => i.taken);
-    list.innerHTML = ng.length ? grp(ng, "ng")
-      : '<div class="msg ok" style="font-size:18px;font-weight:700">必要な写真はすべて撮影済みです。</div>';
-    if (ok.length) {
-      doneWrap.classList.remove("hidden");
-      $("done-sum").textContent = "撮影済みの項目 " + ok.length + " 件（追加で撮るときはこちら）";
-      $("done-list").innerHTML = grp(ok, "done");
-    } else doneWrap.classList.add("hidden");
+    // 作業ごとにまとめる（台帳に書かれている順のまま）
+    const works = [];
+    p.items.forEach((i) => { let w = works.find((x) => x.work === i.work); if (!w) { w = { work: i.work, items: [] }; works.push(w); } w.items.push(i); });
+    works.forEach((w) => { w.rest = w.items.filter((i) => !i.taken).length; });
+    const ng = works.filter((w) => w.rest > 0), ok = works.filter((w) => !w.rest);
+    // 直前にこの端末から送った作業を、一番上に出す（続けて同じ作業を撮りやすくするため）
+    const li = ng.findIndex((w) => w.work === ls.get(LS_LASTWORK + site));
+    if (li > 0) ng.unshift(ng.splice(li, 1)[0]);
+
+    if (p.items.length > ONE_STEP_MAX) {
+      // 2段階：作業のボタン → 押すと、その作業の区分のボタンが開く
+      $("short-note").textContent = "作業を押すと、その作業の区分が開きます。区分を押して写真を選ぶと、作業と区分が自動で付きます。";
+      list.innerHTML = ng.length ? ng.map((w) => workHtml(w, w.work === openWork)).join("") : ALL_DONE;
+      if (ok.length) {
+        doneWrap.classList.remove("hidden");
+        $("done-sum").textContent = "撮影済みの作業 " + ok.length + " 件（追加で撮るときはこちら）";
+        $("done-list").innerHTML = ok.map((w) => workHtml(w, w.work === openWork)).join("");
+      } else doneWrap.classList.add("hidden");
+    } else {
+      // 1段：区分のボタンを最初から全部並べる（項目が少ない現場）
+      $("short-note").textContent = "撮りたい項目を押してから写真を選ぶと、作業と区分が自動で付きます。";
+      const grp = (ws, cls) => ws.map((w) => {
+        const items = w.items.filter((i) => (cls === "ng" ? !i.taken : i.taken));
+        return items.length ? '<div class="wgrp"><h3>' + escapeHtml(w.work) + "</h3>" + items.map((i) => itemHtml(i, cls)).join("") + "</div>" : "";
+      }).join("");
+      const ngHtml = grp(ng.concat(ok), "ng");
+      list.innerHTML = ngHtml || ALL_DONE;
+      const okHtml = grp(works, "done");
+      if (okHtml) {
+        doneWrap.classList.remove("hidden");
+        $("done-sum").textContent = "撮影済みの項目 " + p.items.filter((i) => i.taken).length + " 件（追加で撮るときはこちら）";
+        $("done-list").innerHTML = okHtml;
+      } else doneWrap.classList.add("hidden");
+    }
+    $("short-block").querySelectorAll(".wb").forEach((el) => {
+      el.onclick = () => { openWork = (openWork === el.dataset.wk ? "" : el.dataset.wk); shortTarget = null; shortFiles = []; renderShort(); };
+    });
     $("short-block").querySelectorAll(".ib").forEach((el) => { el.onclick = () => pickFor(el.dataset.w, el.dataset.k); });
     renderShortSend();
   }
@@ -438,6 +491,9 @@
     const go = $("short-go");
     if (go) go.disabled = true;
     const r = await enqueue(sel.value, sel.options[sel.selectedIndex].text, shortFiles);
+    // 直前に送った作業を覚えておき、次に開いたとき一番上に出す（続けて同じ作業を撮ることが多いため）
+    ls.set(LS_LASTWORK + sel.value, shortTarget.work);
+    openWork = shortTarget.work;
     shortTarget = null; shortFiles = [];
     $("short-file").value = "";
     renderAll();                 // 電波がなくても、ここでボタンが「撮影済み」に変わる
@@ -496,19 +552,21 @@
   }
 
   // 区分の自動付け（事務側と同じ決まり）：同じ作業の写真を撮影順に並べる
-  //   枚数と区分の数が同じ → 順番どおり ／ 区分が1つ → それ ／ 3区分で2枚以上 → 最初＝作業前・最後＝作業完了・間＝作業中
-  //   それ以外は空欄にして、現場でワンタップで選べるようにする
+  //   区分が1つだけの作業 → その1つ
+  //   区分が「作業前・作業中・作業完了」の3つだけの作業に、写真がちょうど3枚 → 撮影順に 作業前・作業中・作業完了
+  //   それ以外（アワーメーターを含む作業、樹種が並ぶ作業など）→ 空欄のままにして、現場で候補ボタンから選んでもらう
+  //   ※ 間違った区分が静かに付くより、空欄にして大きな警告を出すほうが直しやすいため（2026-12-08 依頼者承認：案A）
   function autoKubun(work) {
     if (!work || work === OTHER) return;
     const list = kubunList(currentSite(), work);
     const g = picked.filter((p) => p.work === work).sort((a, b) => a.shotAt - b.shotAt);
     const n = g.length;
+    const isSeq = list.length === SEQ.length && SEQ.every((s) => list.indexOf(s) >= 0);
     g.forEach((p, i) => {
       if (p.manual) return; // 現場の人が自分で直した区分は書き換えない
       let k = "";
-      if (n === list.length) k = list[i];
-      else if (list.length === 1) k = list[0];
-      else if (list.length === 3 && n >= 2) k = i === 0 ? list[0] : (i === n - 1 ? list[2] : list[1]);
+      if (list.length === 1) k = list[0];
+      else if (isSeq && n === SEQ.length) k = SEQ[i];
       p.kubun = k || "";
     });
   }
@@ -765,7 +823,7 @@
     $("file-input").addEventListener("change", (e) => { onPick(e).then(buildThumbs); });
     $("site-select").addEventListener("change", () => {
       updateSendBtn(); ls.set(LS_SITE, $("site-select").value);
-      shortTarget = null; shortFiles = [];
+      shortTarget = null; shortFiles = []; openWork = ""; updateSiteNote();
       renderWorkOptions(); renderWork(); renderAll(); loadResult(); refreshProgress();
     });
     $("send-btn").addEventListener("click", onSendClick);

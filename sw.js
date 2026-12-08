@@ -3,7 +3,7 @@
 //   v3: 公開先の一時保存で古い画面が残る問題を修正
 //   v4: 送信前に作業を付けられるようにし、送信直後に端末内で過不足を出せるようにした
 //   v5: 足りない項目から撮る画面を追加し、過不足の表示を見やすくした
-const CACHE = "kokuyurin-photo-v5";
+const CACHE = "kokuyurin-photo-v6";
 const SHELL = ["./", "index.html", "app.js", "config.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {
